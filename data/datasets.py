@@ -17,6 +17,99 @@ except ImportError:
     # for higher version of timm
     from timm.data import ImageDataset as TimmDatasetTar
 
+
+def _find_file_upwards(root, filename, max_depth=6):
+    current = os.path.abspath(root)
+    for _ in range(max_depth):
+        candidate = os.path.join(current, filename)
+        if os.path.exists(candidate):
+            return candidate
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    return None
+
+
+def _imagenet_class_to_idx(data_path):
+    train_root = os.path.join(data_path, 'train')
+    if os.path.isdir(train_root):
+        classes = sorted(
+            entry for entry in os.listdir(train_root)
+            if os.path.isdir(os.path.join(train_root, entry))
+        )
+        if classes:
+            return {cls_name: idx for idx, cls_name in enumerate(classes)}
+
+    mapping_path = _find_file_upwards(data_path, 'LOC_synset_mapping.txt')
+    if mapping_path:
+        with open(mapping_path) as mapping_file:
+            classes = sorted(
+                line.split()[0] for line in mapping_file if line.strip()
+            )
+        return {cls_name: idx for idx, cls_name in enumerate(classes)}
+
+    raise FileNotFoundError(
+        f'Could not infer ImageNet classes from {train_root} or '
+        'LOC_synset_mapping.txt'
+    )
+
+
+def _has_class_subdirs(root):
+    if not os.path.isdir(root):
+        return False
+    return any(
+        os.path.isdir(os.path.join(root, entry)) for entry in os.listdir(root)
+    )
+
+
+class ImageNetFlatValDataset(torch.utils.data.Dataset):
+    def __init__(self, root, data_path, transform=None, target_transform=None,
+                 loader=default_loader):
+        self.root = root
+        self.transform = transform
+        self.target_transform = target_transform
+        self.loader = loader
+
+        solution_path = _find_file_upwards(data_path, 'LOC_val_solution.csv')
+        if solution_path is None:
+            raise FileNotFoundError(
+                'Flat ImageNet val directory requires LOC_val_solution.csv'
+            )
+
+        class_to_idx = _imagenet_class_to_idx(data_path)
+        samples = []
+        with open(solution_path) as solution_file:
+            next(solution_file, None)
+            for line in solution_file:
+                line = line.strip()
+                if not line:
+                    continue
+                image_id, prediction = line.split(',', 1)
+                synset = prediction.split()[0]
+                image_path = os.path.join(root, f'{image_id}.JPEG')
+                if os.path.exists(image_path):
+                    samples.append((image_path, class_to_idx[synset]))
+
+        if not samples:
+            raise RuntimeError(f'Found 0 validation images in {root}')
+
+        self.samples = samples
+        self.targets = [target for _, target in samples]
+
+    def __getitem__(self, index):
+        path, target = self.samples[index]
+        sample = self.loader(path)
+        if self.transform is not None:
+            sample = self.transform(sample)
+        if self.target_transform is not None:
+            target = self.target_transform(target)
+        return sample, target
+
+    def __len__(self):
+        return len(self.samples)
+
+
 class INatDataset(ImageFolder):
     def __init__(self, root, train=True, year=2018, transform=None, target_transform=None,
                  category='name', loader=default_loader):
@@ -75,7 +168,11 @@ def build_dataset(is_train, args):
             dataset = TimmDatasetTar(data_dir, transform=transform)
         else:
             root = os.path.join(args.data_path, 'train' if is_train else 'val')
-            dataset = datasets.ImageFolder(root, transform=transform)
+            if is_train or _has_class_subdirs(root):
+                dataset = datasets.ImageFolder(root, transform=transform)
+            else:
+                dataset = ImageNetFlatValDataset(
+                    root, args.data_path, transform=transform)
         nb_classes = 1000
     elif args.data_set == 'IMNETEE':
         root = os.path.join(args.data_path, 'train' if is_train else 'val')
