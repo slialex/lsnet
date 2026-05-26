@@ -1,5 +1,6 @@
 import torch
 import itertools
+import torch.nn as nn
 
 from timm.models.vision_transformer import trunc_normal_
 from timm.models.layers import SqueezeExcite
@@ -72,16 +73,50 @@ class Residual(torch.nn.Module):
         else:
             return x + self.m(x)
 
+class LayerScale2d(torch.nn.Module):
+    def __init__(self, dim, init_values=1e-3):
+        super().__init__()
+        self.gamma = torch.nn.Parameter(
+            init_values * torch.ones(1, dim, 1, 1)
+        )
+
+    def forward(self, x):
+        return x * self.gamma
+
+class GRN(torch.nn.Module):
+    def __init__(self, dim, eps=1e-6):
+        super().__init__()
+        self.gamma = torch.nn.Parameter(torch.zeros(1, dim, 1, 1))
+        self.beta = torch.nn.Parameter(torch.zeros(1, dim, 1, 1))
+        self.eps = eps
+
+    def forward(self, x):
+        gx = torch.norm(x, p=2, dim=(2, 3), keepdim=True)
+        nx = gx / (gx.mean(dim=1, keepdim=True) + self.eps)
+        return self.gamma * (x * nx) + self.beta + x
+
 class FFN(torch.nn.Module):
-    def __init__(self, ed, h):
+    def __init__(self, ed, h, use_grn=False):
         super().__init__()
         self.pw1 = Conv2d_BN(ed, h)
+        self.act = torch.nn.ReLU()
+        self.grn = GRN(h) if use_grn else torch.nn.Identity()
+        self.pw2 = Conv2d_BN(h, ed, bn_weight_init=0)
+
+    def forward(self, x):
+        x = self.pw2(self.grn(self.act(self.pw1(x))))
+        return x
+
+class ConvGLUFFN(torch.nn.Module):
+    def __init__(self, ed, h):
+        super().__init__()
+        self.pw1 = Conv2d_BN(ed, h * 2)
         self.act = torch.nn.ReLU()
         self.pw2 = Conv2d_BN(h, ed, bn_weight_init=0)
 
     def forward(self, x):
-        x = self.pw2(self.act(self.pw1(x)))
-        return x
+        x, gate = self.pw1(x).chunk(2, dim=1)
+        return self.pw2(self.act(x) * gate)
 
 class Attention(torch.nn.Module):
     def __init__(self, dim, key_dim, num_heads=8,
@@ -141,6 +176,61 @@ class Attention(torch.nn.Module):
         x = self.proj(x)
         return x
 
+class CoordinateAttention(torch.nn.Module):
+    def __init__(self, inp, reduction=4, gate_bias=None,
+                 residual_scale_init=None):
+        super().__init__()
+        mip = max(8, inp // reduction)
+        self.conv1 = torch.nn.Conv2d(inp, mip, kernel_size=1, bias=False)
+        self.bn1 = torch.nn.BatchNorm2d(mip)
+        self.act = torch.nn.ReLU(inplace=True)
+        self.conv_h = torch.nn.Conv2d(mip, inp, kernel_size=1)
+        self.conv_w = torch.nn.Conv2d(mip, inp, kernel_size=1)
+        self.residual_scale = None
+        if gate_bias is not None:
+            torch.nn.init.constant_(self.conv_h.bias, gate_bias)
+            torch.nn.init.constant_(self.conv_w.bias, gate_bias)
+        if residual_scale_init is not None:
+            self.residual_scale = torch.nn.Parameter(
+                torch.tensor(float(residual_scale_init))
+            )
+
+    def forward(self, x):
+        identity = x
+        _, _, h, w = x.size()
+
+        x_h = x.mean(dim=3, keepdim=True)
+        x_w = x.mean(dim=2, keepdim=True).permute(0, 1, 3, 2)
+
+        y = torch.cat([x_h, x_w], dim=2)
+        y = self.act(self.bn1(self.conv1(y)))
+
+        x_h, x_w = torch.split(y, [h, w], dim=2)
+        x_w = x_w.permute(0, 1, 3, 2)
+
+        a_h = self.conv_h(x_h).sigmoid()
+        a_w = self.conv_w(x_w).sigmoid()
+        if self.residual_scale is not None:
+            return identity * (1 + self.residual_scale * (a_h * a_w - 1))
+        return identity * a_h * a_w
+
+class ECALayer(torch.nn.Module):
+    def __init__(self, channels, gamma=2, b=1):
+        super().__init__()
+        t = int(abs((torch.log2(torch.tensor(channels, dtype=torch.float32)) + b) / gamma))
+        k_size = t if t % 2 else t + 1
+        self.avg_pool = torch.nn.AdaptiveAvgPool2d(1)
+        self.conv = torch.nn.Conv1d(
+            1, 1, kernel_size=k_size,
+            padding=(k_size - 1) // 2, bias=False
+        )
+
+    def forward(self, x):
+        y = self.avg_pool(x)
+        y = y.squeeze(-1).transpose(-1, -2)
+        y = self.conv(y).transpose(-1, -2).unsqueeze(-1).sigmoid()
+        return x * y
+
 class RepVGGDW(torch.nn.Module):
     def __init__(self, ed) -> None:
         super().__init__()
@@ -172,7 +262,50 @@ class RepVGGDW(torch.nn.Module):
         conv.bias.data.copy_(final_conv_b)
         return conv
 
-import torch.nn as nn
+class RepVGGDWMixer(torch.nn.Module):
+    def __init__(self, ed) -> None:
+        super().__init__()
+        self.conv = Conv2d_BN(ed, ed, 3, 1, 1, groups=ed)
+        self.conv1 = Conv2d_BN(ed, ed, 1, 1, 0, groups=ed)
+
+    def forward(self, x):
+        return self.conv(x) + self.conv1(x)
+
+class RepVGGDW_Enhanced(torch.nn.Module):
+    def __init__(self, ed, conv5_bn_weight_init=1) -> None:
+        super().__init__()
+        self.conv = Conv2d_BN(ed, ed, 3, 1, 1, groups=ed)
+        self.conv1 = Conv2d_BN(ed, ed, 1, 1, 0, groups=ed)
+        self.conv5 = Conv2d_BN(
+            ed, ed, 5, 1, 2, groups=ed,
+            bn_weight_init=conv5_bn_weight_init
+        )
+        self.dim = ed
+
+    def forward(self, x):
+        return self.conv(x) + self.conv1(x) + self.conv5(x) + x
+
+    @torch.no_grad()
+    def fuse(self):
+        conv = self.conv.fuse()
+        conv1 = self.conv1.fuse()
+        conv5 = self.conv5.fuse()
+
+        conv_w = torch.nn.functional.pad(conv.weight, [1, 1, 1, 1])
+        conv1_w = torch.nn.functional.pad(conv1.weight, [2, 2, 2, 2])
+        identity = torch.zeros_like(conv5.weight)
+        identity[:, :, 2, 2] = 1.0
+
+        final_conv_w = conv5.weight + conv_w + conv1_w + identity
+        final_conv_b = conv5.bias + conv.bias + conv1.bias
+
+        fused = torch.nn.Conv2d(
+            self.dim, self.dim, 5, 1, 2, groups=self.dim,
+            device=conv5.weight.device
+        )
+        fused.weight.data.copy_(final_conv_w)
+        fused.bias.data.copy_(final_conv_b)
+        return fused
 
 class LKP(nn.Module):
     def __init__(self, dim, lks, sks, groups):
@@ -205,17 +338,52 @@ class LSConv(nn.Module):
     def forward(self, x):
         return self.bn(self.ska(x, self.lkp(x))) + x
 
+class LSConvMixer(nn.Module):
+    def __init__(self, dim):
+        super(LSConvMixer, self).__init__()
+        self.lkp = LKP(dim, lks=7, sks=3, groups=8)
+        self.ska = SKA()
+        self.bn = nn.BatchNorm2d(dim)
+
+    def forward(self, x):
+        return self.bn(self.ska(x, self.lkp(x)))
+
 class Block(torch.nn.Module):    
     def __init__(self,
                  ed, kd, nh=8,
                  ar=4,
                  resolution=14,
-                 stage=-1, depth=-1):
+                 stage=-1, depth=-1,
+                 attention_type='se',
+                 rep_type='base',
+                 ffn_type='base'):
         super().__init__()
             
         if depth % 2 == 0:
-            self.mixer = RepVGGDW(ed)
-            self.se = SqueezeExcite(ed, 0.25)
+            if rep_type == 'base':
+                self.mixer = RepVGGDW(ed)
+            elif rep_type == 'enhanced':
+                self.mixer = RepVGGDW_Enhanced(ed)
+            elif rep_type == 'enhanced_zero':
+                self.mixer = RepVGGDW_Enhanced(ed, conv5_bn_weight_init=0)
+            else:
+                raise ValueError(f'Unsupported rep_type: {rep_type}')
+
+            if attention_type == 'se':
+                self.se = SqueezeExcite(ed, 0.25)
+            elif attention_type == 'se_r0125':
+                self.se = SqueezeExcite(ed, 0.125)
+            elif attention_type == 'eca':
+                self.se = ECALayer(ed)
+            elif attention_type == 'ca':
+                self.se = CoordinateAttention(ed, reduction=4)
+            elif attention_type == 'ca_lite':
+                self.se = CoordinateAttention(
+                    ed, reduction=16, gate_bias=2.0,
+                    residual_scale_init=0.1
+                )
+            else:
+                raise ValueError(f'Unsupported attention_type: {attention_type}')
         else:
             self.se = torch.nn.Identity()
             if stage == 3:
@@ -223,10 +391,74 @@ class Block(torch.nn.Module):
             else:
                 self.mixer = LSConv(ed)
 
-        self.ffn = Residual(FFN(ed, int(ed * 2)))
+        if ffn_type == 'base':
+            self.ffn = Residual(FFN(ed, int(ed * 2)))
+        elif ffn_type == 'grn':
+            self.ffn = Residual(FFN(ed, int(ed * 2), use_grn=True))
+        elif ffn_type == 'glu':
+            self.ffn = Residual(ConvGLUFFN(ed, int(ed * 4 / 3)))
+        else:
+            raise ValueError(f'Unsupported ffn_type: {ffn_type}')
 
     def forward(self, x):
         return self.ffn(self.se(self.mixer(x)))
+
+class MetaFormerBlock(torch.nn.Module):
+    def __init__(self,
+                 ed, kd, nh=8,
+                 ar=4,
+                 resolution=14,
+                 stage=-1, depth=-1,
+                 attention_type='se',
+                 rep_type='base',
+                 ffn_type='base',
+                 layer_scale_init=1e-3):
+        super().__init__()
+
+        self.norm1 = nn.BatchNorm2d(ed)
+        self.norm2 = nn.BatchNorm2d(ed)
+
+        if depth % 2 == 0:
+            if rep_type == 'base':
+                self.mixer = RepVGGDWMixer(ed)
+            else:
+                raise ValueError(
+                    f'MetaFormerBlock only supports rep_type=base, got {rep_type}'
+                )
+
+            if attention_type == 'se':
+                self.se = SqueezeExcite(ed, 0.25)
+            elif attention_type == 'se_r0125':
+                self.se = SqueezeExcite(ed, 0.125)
+            elif attention_type == 'eca':
+                self.se = ECALayer(ed)
+            else:
+                raise ValueError(
+                    f'MetaFormerBlock only supports se/se_r0125/eca, got {attention_type}'
+                )
+        else:
+            self.se = torch.nn.Identity()
+            if stage == 3:
+                self.mixer = Attention(ed, kd, nh, ar, resolution=resolution)
+            else:
+                self.mixer = LSConvMixer(ed)
+
+        if ffn_type == 'base':
+            self.ffn = FFN(ed, int(ed * 2))
+        elif ffn_type == 'grn':
+            self.ffn = FFN(ed, int(ed * 2), use_grn=True)
+        elif ffn_type == 'glu':
+            self.ffn = ConvGLUFFN(ed, int(ed * 4 / 3))
+        else:
+            raise ValueError(f'Unsupported ffn_type: {ffn_type}')
+
+        self.ls1 = LayerScale2d(ed, init_values=layer_scale_init)
+        self.ls2 = LayerScale2d(ed, init_values=layer_scale_init)
+
+    def forward(self, x):
+        x = x + self.ls1(self.se(self.mixer(self.norm1(x))))
+        x = x + self.ls2(self.ffn(self.norm2(x)))
+        return x
 
 class LSNet(torch.nn.Module):
     def __init__(self, img_size=224,
@@ -237,7 +469,13 @@ class LSNet(torch.nn.Module):
                  key_dim=[16, 16, 16, 16],
                  depth=[1, 2, 3, 4],
                  num_heads=[4, 4, 4, 4],
-                 distillation=False, **kwargs):
+                 distillation=False,
+                 attention_type='se',
+                 rep_type='base',
+                 ffn_type='base',
+                 meta_stages=(),
+                 layer_scale_init=1e-3,
+                 **kwargs):
         super().__init__()
 
         resolution = img_size
@@ -253,11 +491,21 @@ class LSNet(torch.nn.Module):
         self.blocks3 = nn.Sequential()
         self.blocks4 = nn.Sequential()
         blocks = [self.blocks1, self.blocks2, self.blocks3, self.blocks4]
+        meta_stages = set(meta_stages)
         
         for i, (ed, kd, dpth, nh, ar) in enumerate(
                 zip(embed_dim, key_dim, depth, num_heads, attn_ratio)):
             for d in range(dpth):
-                blocks[i].append(Block(ed, kd, nh, ar, resolution, stage=i, depth=d))
+                block_cls = MetaFormerBlock if i in meta_stages else Block
+                blocks[i].append(block_cls(
+                    ed, kd, nh, ar, resolution, stage=i, depth=d,
+                    attention_type=attention_type, rep_type=rep_type,
+                    ffn_type=ffn_type, layer_scale_init=layer_scale_init
+                ) if block_cls is MetaFormerBlock else block_cls(
+                    ed, kd, nh, ar, resolution, stage=i, depth=d,
+                    attention_type=attention_type, rep_type=rep_type,
+                    ffn_type=ffn_type
+                ))
             
             if i != len(depth) - 1:
                 blk = blocks[i+1]
@@ -322,6 +570,13 @@ def _create_lsnet(variant, pretrained=False, **kwargs):
     )
     return model
 
+def _check_modified_pretrained(pretrained, variant):
+    if pretrained:
+        raise ValueError(
+            f'Pretrained weights are not registered for {variant}. '
+            'Use pretrained=False and pass a checkpoint through --finetune if needed.'
+        )
+
 @register_model
 def lsnet_t(num_classes=1000, distillation=False, pretrained=False, **kwargs):
     model = _create_lsnet("lsnet_t" + ("_distill" if distillation else ""),
@@ -333,6 +588,183 @@ def lsnet_t(num_classes=1000, distillation=False, pretrained=False, **kwargs):
                   embed_dim=[64, 128, 256, 384],
                   depth=[0, 2, 8, 10],
                   num_heads=[3, 3, 3, 4],
+                  )
+    return model
+
+@register_model
+def lsnet_t_ca(num_classes=1000, distillation=False, pretrained=False, **kwargs):
+    _check_modified_pretrained(pretrained, 'lsnet_t_ca')
+    model = _create_lsnet("lsnet_t" + ("_distill" if distillation else ""),
+                  pretrained=pretrained,
+                  num_classes=num_classes,
+                  distillation=distillation,
+                  img_size=224,
+                  patch_size=8,
+                  embed_dim=[64, 128, 256, 384],
+                  depth=[0, 2, 8, 10],
+                  num_heads=[3, 3, 3, 4],
+                  attention_type='ca',
+                  rep_type='base',
+                  )
+    return model
+
+@register_model
+def lsnet_t_ca_lite(num_classes=1000, distillation=False, pretrained=False, **kwargs):
+    _check_modified_pretrained(pretrained, 'lsnet_t_ca_lite')
+    model = _create_lsnet("lsnet_t" + ("_distill" if distillation else ""),
+                  pretrained=pretrained,
+                  num_classes=num_classes,
+                  distillation=distillation,
+                  img_size=224,
+                  patch_size=8,
+                  embed_dim=[64, 128, 256, 384],
+                  depth=[0, 2, 8, 10],
+                  num_heads=[3, 3, 3, 4],
+                  attention_type='ca_lite',
+                  rep_type='base',
+                  )
+    return model
+
+@register_model
+def lsnet_t_eca(num_classes=1000, distillation=False, pretrained=False, **kwargs):
+    _check_modified_pretrained(pretrained, 'lsnet_t_eca')
+    model = _create_lsnet("lsnet_t" + ("_distill" if distillation else ""),
+                  pretrained=pretrained,
+                  num_classes=num_classes,
+                  distillation=distillation,
+                  img_size=224,
+                  patch_size=8,
+                  embed_dim=[64, 128, 256, 384],
+                  depth=[0, 2, 8, 10],
+                  num_heads=[3, 3, 3, 4],
+                  attention_type='eca',
+                  rep_type='base',
+                  )
+    return model
+
+@register_model
+def lsnet_t_se_r0125(num_classes=1000, distillation=False, pretrained=False, **kwargs):
+    _check_modified_pretrained(pretrained, 'lsnet_t_se_r0125')
+    model = _create_lsnet("lsnet_t" + ("_distill" if distillation else ""),
+                  pretrained=pretrained,
+                  num_classes=num_classes,
+                  distillation=distillation,
+                  img_size=224,
+                  patch_size=8,
+                  embed_dim=[64, 128, 256, 384],
+                  depth=[0, 2, 8, 10],
+                  num_heads=[3, 3, 3, 4],
+                  attention_type='se_r0125',
+                  rep_type='base',
+                  )
+    return model
+
+@register_model
+def lsnet_t_grn_ffn(num_classes=1000, distillation=False, pretrained=False, **kwargs):
+    _check_modified_pretrained(pretrained, 'lsnet_t_grn_ffn')
+    model = _create_lsnet("lsnet_t" + ("_distill" if distillation else ""),
+                  pretrained=pretrained,
+                  num_classes=num_classes,
+                  distillation=distillation,
+                  img_size=224,
+                  patch_size=8,
+                  embed_dim=[64, 128, 256, 384],
+                  depth=[0, 2, 8, 10],
+                  num_heads=[3, 3, 3, 4],
+                  attention_type='se',
+                  rep_type='base',
+                  ffn_type='grn',
+                  )
+    return model
+
+@register_model
+def lsnet_t_meta_stage34(num_classes=1000, distillation=False, pretrained=False, **kwargs):
+    _check_modified_pretrained(pretrained, 'lsnet_t_meta_stage34')
+    model = _create_lsnet("lsnet_t" + ("_distill" if distillation else ""),
+                  pretrained=pretrained,
+                  num_classes=num_classes,
+                  distillation=distillation,
+                  img_size=224,
+                  patch_size=8,
+                  embed_dim=[64, 128, 256, 384],
+                  depth=[0, 2, 8, 10],
+                  num_heads=[3, 3, 3, 4],
+                  attention_type='se',
+                  rep_type='base',
+                  ffn_type='base',
+                  meta_stages=(2, 3),
+                  layer_scale_init=1e-3,
+                  )
+    return model
+
+@register_model
+def lsnet_t_meta_stage34_glu(num_classes=1000, distillation=False, pretrained=False, **kwargs):
+    _check_modified_pretrained(pretrained, 'lsnet_t_meta_stage34_glu')
+    model = _create_lsnet("lsnet_t" + ("_distill" if distillation else ""),
+                  pretrained=pretrained,
+                  num_classes=num_classes,
+                  distillation=distillation,
+                  img_size=224,
+                  patch_size=8,
+                  embed_dim=[64, 128, 256, 384],
+                  depth=[0, 2, 8, 10],
+                  num_heads=[3, 3, 3, 4],
+                  attention_type='se',
+                  rep_type='base',
+                  ffn_type='glu',
+                  meta_stages=(2, 3),
+                  layer_scale_init=1e-3,
+                  )
+    return model
+
+@register_model
+def lsnet_t_rep(num_classes=1000, distillation=False, pretrained=False, **kwargs):
+    _check_modified_pretrained(pretrained, 'lsnet_t_rep')
+    model = _create_lsnet("lsnet_t" + ("_distill" if distillation else ""),
+                  pretrained=pretrained,
+                  num_classes=num_classes,
+                  distillation=distillation,
+                  img_size=224,
+                  patch_size=8,
+                  embed_dim=[64, 128, 256, 384],
+                  depth=[0, 2, 8, 10],
+                  num_heads=[3, 3, 3, 4],
+                  attention_type='se',
+                  rep_type='enhanced',
+                  )
+    return model
+
+@register_model
+def lsnet_t_rep_zero(num_classes=1000, distillation=False, pretrained=False, **kwargs):
+    _check_modified_pretrained(pretrained, 'lsnet_t_rep_zero')
+    model = _create_lsnet("lsnet_t" + ("_distill" if distillation else ""),
+                  pretrained=pretrained,
+                  num_classes=num_classes,
+                  distillation=distillation,
+                  img_size=224,
+                  patch_size=8,
+                  embed_dim=[64, 128, 256, 384],
+                  depth=[0, 2, 8, 10],
+                  num_heads=[3, 3, 3, 4],
+                  attention_type='se',
+                  rep_type='enhanced_zero',
+                  )
+    return model
+
+@register_model
+def lsnet_t_ca_rep(num_classes=1000, distillation=False, pretrained=False, **kwargs):
+    _check_modified_pretrained(pretrained, 'lsnet_t_ca_rep')
+    model = _create_lsnet("lsnet_t" + ("_distill" if distillation else ""),
+                  pretrained=pretrained,
+                  num_classes=num_classes,
+                  distillation=distillation,
+                  img_size=224,
+                  patch_size=8,
+                  embed_dim=[64, 128, 256, 384],
+                  depth=[0, 2, 8, 10],
+                  num_heads=[3, 3, 3, 4],
+                  attention_type='ca',
+                  rep_type='enhanced',
                   )
     return model
 

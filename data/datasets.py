@@ -63,6 +63,14 @@ def _has_class_subdirs(root):
     )
 
 
+def _infer_num_classes(dataset, default=1000):
+    if hasattr(dataset, 'classes'):
+        return len(dataset.classes)
+    if hasattr(dataset, 'class_to_idx'):
+        return len(dataset.class_to_idx)
+    return default
+
+
 class ImageNetFlatValDataset(torch.utils.data.Dataset):
     def __init__(self, root, data_path, transform=None, target_transform=None,
                  loader=default_loader):
@@ -173,7 +181,7 @@ def build_dataset(is_train, args):
             else:
                 dataset = ImageNetFlatValDataset(
                     root, args.data_path, transform=transform)
-        nb_classes = 1000
+        nb_classes = _infer_num_classes(dataset, default=1000)
     elif args.data_set == 'IMNETEE':
         root = os.path.join(args.data_path, 'train' if is_train else 'val')
         dataset = datasets.ImageFolder(root, transform=transform)

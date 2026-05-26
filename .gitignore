@@ -143,3 +143,9 @@ wandb
 pretrain
 *.whl
 ignore
+
+# Experiment artifacts
+logs/
+*.pth
+*.pt
+*.ckpt

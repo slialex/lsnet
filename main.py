@@ -31,6 +31,8 @@ def get_args_parser():
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument('--batch-size', default=256, type=int)
     parser.add_argument('--epochs', default=300, type=int)
+    parser.add_argument('--sched-epochs', default=None, type=int,
+                        help='Epoch count used only to build the LR scheduler')
 
     # Model parameters
     parser.add_argument('--model', default='lsnet_t', type=str, metavar='MODEL',
@@ -319,7 +321,13 @@ def main(args):
     optimizer = create_optimizer(args, model_without_ddp)
     loss_scaler = NativeScaler()
 
-    lr_scheduler, _ = create_scheduler(args, optimizer)
+    if args.sched_epochs is not None:
+        train_epochs = args.epochs
+        args.epochs = args.sched_epochs
+        lr_scheduler, _ = create_scheduler(args, optimizer)
+        args.epochs = train_epochs
+    else:
+        lr_scheduler, _ = create_scheduler(args, optimizer)
 
     criterion = LabelSmoothingCrossEntropy()
 
